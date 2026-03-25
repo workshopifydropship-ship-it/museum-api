@@ -210,3 +210,347 @@ def get_owners_with_specific_lastname(db: Session = Depends(get_db)):
     if result is None:
         raise HTTPException(status_code=404, detail="Таких фамилий нет")
     return create_response_with_sql(result)
+
+# ==================== ЗАДАНИЕ 2: ПРОСТОЙ УРОВЕНЬ ====================
+@router.get("/analytics/wings-by-profit-range", tags=["📊 Аналитика"])
+def get_wings_by_profit_range(
+    db: Session = Depends(get_db),
+    min_profit: float = 1.0,
+    max_profit: float = 2.0
+):
+    """
+    Задание 2 (Простой уровень):
+    Вывести экспонаты с рентабельностью от 1.0 до 2.0
+    """
+    from sqlalchemy import select
+    
+    # Запрос: экспонаты с profit от min_profit до max_profit
+    wings = db.query(models.Wing).filter(
+        models.Wing.profit >= min_profit,
+        models.Wing.profit <= max_profit
+    ).all()
+    
+    # Форматируем результат
+    formatted_result = []
+    for wing in wings:
+        formatted_result.append({
+            "id": wing.id,
+            "name": wing.name,
+            "owner_id": wing.owner_id,
+            "type_id": wing.type_id,
+            "profit": float(wing.profit)
+        })
+    
+    return create_response_with_sql(formatted_result)
+
+
+# ==================== ЗАДАНИЕ 2: ПРОДВИНУТЫЙ УРОВЕНЬ ====================
+@router.get("/analytics/old-wings-low-profit", tags=["📊 Аналитика"])
+def get_old_wings_low_profit(
+    db: Session = Depends(get_db),
+    limit: int = 10,
+    max_profit: float = 1.0
+):
+    """
+    Задание 2 (Продвинутый уровень):
+    Найти 10 самых старых экспонатов с низкой рентабельностью (profit < 1.0)
+    """
+    from sqlalchemy import func
+    
+    # Запрос: экспонаты с profit < max_profit
+    # Сортируем по дате первого перемещения (старые экспонаты)
+    # Используем MIN(m.dt) для определения возраста экспоната
+    
+    query = (
+        db.query(
+            models.Wing.id,
+            models.Wing.name,
+            models.Wing.profit,
+            func.min(models.Move.dt).label("first_appearance_date")
+        )
+        .join(models.Move, models.Wing.id == models.Move.wing_id)
+        .filter(models.Wing.profit < max_profit)
+        .group_by(models.Wing.id, models.Wing.name, models.Wing.profit)
+        .order_by(func.min(models.Move.dt).asc())
+        .limit(limit)
+    )
+    
+    result = query.all()
+    
+    # Форматируем результат
+    formatted_result = []
+    for row in result:
+        formatted_result.append({
+            "id": row.id,
+            "name": row.name,
+            "profit": float(row.profit),
+            "first_appearance_date": row.first_appearance_date.strftime('%Y-%m-%d') if row.first_appearance_date else None
+        })
+    
+    return create_response_with_sql(formatted_result)
+
+
+# ==================== ЗАДАНИЕ 3: ПРОГНОЗ ЗАТРАТ ====================
+@router.get("/analytics/move-cost-forecast", tags=["📊 Аналитика"])
+def get_move_cost_forecast(
+    db: Session = Depends(get_db)
+):
+    """
+    Задание 3:
+    Спрогнозировать затраты на основе исторических данных о стоимости продвижения
+    Использует LAG() OVER() для сравнения с предыдущим периодом
+    """
+    from sqlalchemy import func, text
+    
+    # Запрос с группировкой по месяцам и LAG для анализа динамики
+    # Используем raw SQL для LAG (SQLite поддерживает оконные функции с версии 3.25)
+    query = text("""
+        WITH monthly_costs AS (
+            SELECT
+                strftime('%Y-%m', dt) AS month,
+                AVG(price) AS avg_price,
+                SUM(price) AS total_cost,
+                COUNT(*) AS moves_count
+            FROM moves
+            WHERE price IS NOT NULL
+            GROUP BY strftime('%Y-%m', dt)
+        )
+        SELECT
+            month,
+            total_cost,
+            moves_count,
+            LAG(total_cost) OVER (ORDER BY month) AS previous_month_cost,
+            CASE
+                WHEN LAG(total_cost) OVER (ORDER BY month) IS NOT NULL 
+                     AND LAG(total_cost) OVER (ORDER BY month) > 0
+                THEN ROUND(
+                    (total_cost - LAG(total_cost) OVER (ORDER BY month)) * 100.0 
+                    / LAG(total_cost) OVER (ORDER BY month), 2)
+                ELSE NULL
+            END AS growth_percent
+        FROM monthly_costs
+        ORDER BY month DESC
+    """)
+    
+    result = db.execute(query).fetchall()
+    
+    # Форматируем результат
+    formatted_result = []
+    for row in result:
+        formatted_result.append({
+            "month": row[0],
+            "total_cost": float(row[1]) if row[1] else None,
+            "moves_count": row[2],
+            "previous_month_cost": float(row[3]) if row[3] else None,
+            "growth_percent": row[4]
+        })
+    
+    # Добавляем простой прогноз на следующие 3 месяца
+    if formatted_result and len(formatted_result) >= 3:
+        # Берем последние 3 месяца для расчета тренда
+        recent_months = formatted_result[:3]
+        growth_rates = [r["growth_percent"] for r in recent_months if r["growth_percent"] is not None]
+        
+        if growth_rates:
+            avg_growth = sum(growth_rates) / len(growth_rates)
+            last_month = recent_months[0]["month"]
+            last_cost = recent_months[0]["total_cost"]
+            
+            # Простой прогноз
+            forecast = []
+            for i in range(1, 4):
+                import datetime
+                # Прибавляем месяц
+                year, month = map(int, last_month.split('-'))
+                next_month = month + i
+                next_year = year
+                if next_month > 12:
+                    next_month -= 12
+                    next_year += 1
+                forecast_month = f"{next_year:04d}-{next_month:02d}"
+                
+                predicted_cost = last_cost * (1 + avg_growth / 100 * i)
+                forecast.append({
+                    "month": forecast_month,
+                    "predicted_cost": round(predicted_cost, 2)
+                })
+            
+            formatted_result = {
+                "historical_data": formatted_result,
+                "forecast": forecast,
+                "avg_growth_rate_percent": round(avg_growth, 2)
+            }
+    
+    return create_response_with_sql(formatted_result)
+
+    # ==================== ЗАДАНИЕ 2: ПРОСТОЙ УРОВЕНЬ ====================
+@router.get("/analytics/wings-by-profit-range", tags=["📊 Аналитика"])
+def get_wings_by_profit_range(
+    db: Session = Depends(get_db),
+    min_profit: float = 1.0,
+    max_profit: float = 2.0
+):
+    """
+    Задание 2 (Простой уровень):
+    Вывести экспонаты с рентабельностью от 1.0 до 2.0
+    """
+    from sqlalchemy import select
+    
+    # Запрос: экспонаты с profit от min_profit до max_profit
+    wings = db.query(models.Wing).filter(
+        models.Wing.profit >= min_profit,
+        models.Wing.profit <= max_profit
+    ).all()
+    
+    # Форматируем результат
+    formatted_result = []
+    for wing in wings:
+        formatted_result.append({
+            "id": wing.id,
+            "name": wing.name,
+            "owner_id": wing.owner_id,
+            "type_id": wing.type_id,
+            "profit": float(wing.profit)
+        })
+    
+    return create_response_with_sql(formatted_result)
+
+
+# ==================== ЗАДАНИЕ 2: ПРОДВИНУТЫЙ УРОВЕНЬ ====================
+@router.get("/analytics/old-wings-low-profit", tags=["📊 Аналитика"])
+def get_old_wings_low_profit(
+    db: Session = Depends(get_db),
+    limit: int = 10,
+    max_profit: float = 1.0
+):
+    """
+    Задание 2 (Продвинутый уровень):
+    Найти 10 самых старых экспонатов с низкой рентабельностью (profit < 1.0)
+    """
+    from sqlalchemy import func
+    
+    # Запрос: экспонаты с profit < max_profit
+    # Сортируем по дате первого перемещения (старые экспонаты)
+    # Используем MIN(m.dt) для определения возраста экспоната
+    
+    query = (
+        db.query(
+            models.Wing.id,
+            models.Wing.name,
+            models.Wing.profit,
+            func.min(models.Move.dt).label("first_appearance_date")
+        )
+        .join(models.Move, models.Wing.id == models.Move.wing_id)
+        .filter(models.Wing.profit < max_profit)
+        .group_by(models.Wing.id, models.Wing.name, models.Wing.profit)
+        .order_by(func.min(models.Move.dt).asc())
+        .limit(limit)
+    )
+    
+    result = query.all()
+    
+    # Форматируем результат
+    formatted_result = []
+    for row in result:
+        formatted_result.append({
+            "id": row.id,
+            "name": row.name,
+            "profit": float(row.profit),
+            "first_appearance_date": row.first_appearance_date.strftime('%Y-%m-%d') if row.first_appearance_date else None
+        })
+    
+    return create_response_with_sql(formatted_result)
+
+
+# ==================== ЗАДАНИЕ 3: ПРОГНОЗ ЗАТРАТ ====================
+@router.get("/analytics/move-cost-forecast", tags=["📊 Аналитика"])
+def get_move_cost_forecast(
+    db: Session = Depends(get_db)
+):
+    """
+    Задание 3:
+    Спрогнозировать затраты на основе исторических данных о стоимости продвижения
+    Использует LAG() OVER() для сравнения с предыдущим периодом
+    """
+    from sqlalchemy import func, text
+    
+    # Запрос с группировкой по месяцам и LAG для анализа динамики
+    # Используем raw SQL для LAG (SQLite поддерживает оконные функции с версии 3.25)
+    query = text("""
+        WITH monthly_costs AS (
+            SELECT
+                strftime('%Y-%m', dt) AS month,
+                AVG(price) AS avg_price,
+                SUM(price) AS total_cost,
+                COUNT(*) AS moves_count
+            FROM moves
+            WHERE price IS NOT NULL
+            GROUP BY strftime('%Y-%m', dt)
+        )
+        SELECT
+            month,
+            total_cost,
+            moves_count,
+            LAG(total_cost) OVER (ORDER BY month) AS previous_month_cost,
+            CASE
+                WHEN LAG(total_cost) OVER (ORDER BY month) IS NOT NULL 
+                     AND LAG(total_cost) OVER (ORDER BY month) > 0
+                THEN ROUND(
+                    (total_cost - LAG(total_cost) OVER (ORDER BY month)) * 100.0 
+                    / LAG(total_cost) OVER (ORDER BY month), 2)
+                ELSE NULL
+            END AS growth_percent
+        FROM monthly_costs
+        ORDER BY month DESC
+    """)
+    
+    result = db.execute(query).fetchall()
+    
+    # Форматируем результат
+    formatted_result = []
+    for row in result:
+        formatted_result.append({
+            "month": row[0],
+            "total_cost": float(row[1]) if row[1] else None,
+            "moves_count": row[2],
+            "previous_month_cost": float(row[3]) if row[3] else None,
+            "growth_percent": row[4]
+        })
+    
+    # Добавляем простой прогноз на следующие 3 месяца
+    if formatted_result and len(formatted_result) >= 3:
+        # Берем последние 3 месяца для расчета тренда
+        recent_months = formatted_result[:3]
+        growth_rates = [r["growth_percent"] for r in recent_months if r["growth_percent"] is not None]
+        
+        if growth_rates:
+            avg_growth = sum(growth_rates) / len(growth_rates)
+            last_month = recent_months[0]["month"]
+            last_cost = recent_months[0]["total_cost"]
+            
+            # Простой прогноз
+            forecast = []
+            for i in range(1, 4):
+                import datetime
+                # Прибавляем месяц
+                year, month = map(int, last_month.split('-'))
+                next_month = month + i
+                next_year = year
+                if next_month > 12:
+                    next_month -= 12
+                    next_year += 1
+                forecast_month = f"{next_year:04d}-{next_month:02d}"
+                
+                predicted_cost = last_cost * (1 + avg_growth / 100 * i)
+                forecast.append({
+                    "month": forecast_month,
+                    "predicted_cost": round(predicted_cost, 2)
+                })
+            
+            formatted_result = {
+                "historical_data": formatted_result,
+                "forecast": forecast,
+                "avg_growth_rate_percent": round(avg_growth, 2)
+            }
+    
+    return create_response_with_sql(formatted_result)
